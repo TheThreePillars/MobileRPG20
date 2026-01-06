@@ -1,0 +1,108 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Base styles */
+@layer base {
+  html {
+    @apply antialiased;
+  }
+
+  body {
+    @apply bg-dark-900 text-white font-body min-h-screen;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    @apply w-2;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-dark-800;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-dark-500 rounded-full;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-dark-400;
+  }
+}
+
+/* Component styles */
+@layer components {
+  /* Buttons */
+  .btn {
+    @apply px-4 py-2 rounded-lg font-medium transition-all duration-200
+           focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-dark-900;
+  }
+
+  .btn-primary {
+    @apply btn bg-primary-600 hover:bg-primary-700 text-white focus:ring-primary-500;
+  }
+
+  .btn-secondary {
+    @apply btn bg-dark-600 hover:bg-dark-500 text-white focus:ring-dark-400;
+  }
+
+  .btn-accent {
+    @apply btn bg-accent-gold hover:bg-yellow-500 text-dark-900 focus:ring-accent-gold;
+  }
+
+  /* Cards */
+  .card {
+    @apply bg-dark-700 rounded-xl p-4 border border-dark-600;
+  }
+
+  .card-hover {
+    @apply card hover:border-primary-500 hover:shadow-lg hover:shadow-primary-900/20
+           transition-all duration-200 cursor-pointer;
+  }
+
+  /* Inputs */
+  .input {
+    @apply w-full px-4 py-2 bg-dark-800 border border-dark-600 rounded-lg
+           text-white placeholder-dark-300
+           focus:outline-none focus:border-primary-500 focus:ring-1 focus:ring-primary-500;
+  }
+
+  /* Game UI elements */
+  .stat-box {
+    @apply bg-dark-800 rounded-lg p-2 text-center border border-dark-600;
+  }
+
+  .hp-bar {
+    @apply h-2 bg-dark-600 rounded-full overflow-hidden;
+  }
+
+  .hp-bar-fill {
+    @apply h-full bg-gradient-to-r from-red-600 to-red-500 transition-all duration-300;
+  }
+
+  /* Dice */
+  .dice-button {
+    @apply w-12 h-12 rounded-lg bg-dark-700 border-2 border-dark-500
+           flex items-center justify-center font-bold
+           hover:border-accent-gold hover:text-accent-gold
+           active:scale-95 transition-all duration-150;
+  }
+}
+
+/* Utility classes */
+@layer utilities {
+  .text-glow {
+    text-shadow: 0 0 10px currentColor, 0 0 20px currentColor;
+  }
+
+  .bg-gradient-dark {
+    @apply bg-gradient-to-b from-dark-800 to-dark-900;
+  }
+
+  .safe-area-inset {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+}
