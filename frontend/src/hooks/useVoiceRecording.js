@@ -150,7 +150,8 @@ export function useVoiceRecording() {
 }
 
 /**
- * Hook for text-to-speech playback.
+ * Hook for text-to-speech playback with sentence-by-sentence streaming.
+ * Splits text into sentences and starts playing immediately while loading the rest.
  */
 export function useTextToSpeech() {
   const [isPlaying, setIsPlaying] = useState(false);
@@ -158,56 +159,206 @@ export function useTextToSpeech() {
   const [error, setError] = useState(null);
 
   const audioRef = useRef(null);
+  const audioQueueRef = useRef([]);
+  const isPlayingQueueRef = useRef(false);
+  const abortControllerRef = useRef(null);
 
-  // Speak text
-  const speak = useCallback(async (text, voice = 'dm') => {
+  // Split text into sentences for streaming playback
+  const splitIntoSentences = (text) => {
+    // Split on sentence-ending punctuation, keeping the punctuation
+    const sentences = text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text];
+    return sentences.map(s => s.trim()).filter(s => s.length > 0);
+  };
+
+  // Play the next audio in the queue
+  const playNextInQueue = useCallback(() => {
+    if (audioQueueRef.current.length === 0) {
+      isPlayingQueueRef.current = false;
+      setIsPlaying(false);
+      return;
+    }
+
+    const nextUrl = audioQueueRef.current.shift();
+    const audio = new Audio(nextUrl);
+    audioRef.current = audio;
+
+    audio.onloadeddata = () => {
+      setIsLoading(false);
+      setIsPlaying(true);
+      const playPromise = audio.play();
+      if (playPromise !== undefined) {
+        playPromise.catch((err) => {
+          console.warn('Audio autoplay blocked:', err);
+          setError('Audio blocked by browser. Click to enable.');
+          setIsPlaying(false);
+          isPlayingQueueRef.current = false;
+        });
+      }
+    };
+
+    audio.onended = () => {
+      // Play next sentence when this one finishes
+      playNextInQueue();
+    };
+
+    audio.onerror = (e) => {
+      console.error('Audio playback error:', e);
+      // Try to continue with next sentence on error
+      playNextInQueue();
+    };
+  }, []);
+
+  // Speak text with voice profile support - uses sentence streaming
+  const speak = useCallback(async (text, voiceOptions = {}) => {
     if (!text) return;
+
+    // Cancel any previous speech
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+    }
+    audioQueueRef.current = [];
+    isPlayingQueueRef.current = false;
 
     setError(null);
     setIsLoading(true);
 
-    try {
-      const response = await api.post('/voice/tts', { text, voice });
-      const audioUrl = response.data.audio_url;
+    // Create new abort controller for this speech
+    abortControllerRef.current = new AbortController();
 
-      // Create audio element and play
-      if (audioRef.current) {
-        audioRef.current.pause();
+    // Split into sentences for faster first-audio playback
+    const sentences = splitIntoSentences(text);
+
+    // If text is short (1-2 sentences), just play it all at once
+    if (sentences.length <= 2 || text.length < 100) {
+      try {
+        const requestBody = typeof voiceOptions === 'string'
+          ? { text, voice: voiceOptions }
+          : {
+              text,
+              voice: voiceOptions.voice || 'dm',
+              voice_profile_id: voiceOptions.voice_profile_id,
+              npc_type: voiceOptions.npc_type
+            };
+
+        const response = await api.post('/voice/tts', requestBody);
+        const audioUrl = response.data.audio_url;
+
+        const audio = new Audio(audioUrl);
+        audioRef.current = audio;
+
+        audio.onloadeddata = () => {
+          setIsLoading(false);
+          setIsPlaying(true);
+          const playPromise = audio.play();
+          if (playPromise !== undefined) {
+            playPromise.catch((err) => {
+              console.warn('Audio autoplay blocked:', err);
+              setError('Audio blocked by browser. Click to enable.');
+              setIsPlaying(false);
+            });
+          }
+        };
+
+        audio.onended = () => setIsPlaying(false);
+        audio.onerror = () => {
+          setError('Failed to play audio');
+          setIsLoading(false);
+          setIsPlaying(false);
+        };
+      } catch (err) {
+        console.error('TTS failed:', err);
+        setError(err.response?.data?.detail || 'Speech synthesis failed');
+        setIsLoading(false);
+      }
+      return;
+    }
+
+    // For longer text, use sentence-by-sentence streaming
+    isPlayingQueueRef.current = true;
+    let firstSentenceStarted = false;
+
+    // Request TTS for all sentences in parallel, but play sequentially
+    const ttsPromises = sentences.map(async (sentence, index) => {
+      try {
+        const requestBody = typeof voiceOptions === 'string'
+          ? { text: sentence, voice: voiceOptions }
+          : {
+              text: sentence,
+              voice: voiceOptions.voice || 'dm',
+              voice_profile_id: voiceOptions.voice_profile_id,
+              npc_type: voiceOptions.npc_type
+            };
+
+        const response = await api.post('/voice/tts', requestBody);
+        return { index, audioUrl: response.data.audio_url };
+      } catch (err) {
+        console.error(`TTS failed for sentence ${index}:`, err);
+        return { index, audioUrl: null };
+      }
+    });
+
+    // Process results as they come in
+    for (const promise of ttsPromises) {
+      const result = await promise;
+
+      // Check if we've been cancelled
+      if (abortControllerRef.current?.signal.aborted) {
+        return;
       }
 
-      // audioUrl already includes /api prefix, so just use it directly
-      const audio = new Audio(audioUrl);
-      audioRef.current = audio;
+      if (result.audioUrl) {
+        if (!firstSentenceStarted) {
+          // Start playing immediately with the first sentence
+          firstSentenceStarted = true;
+          setIsLoading(false);
 
-      audio.onloadeddata = () => {
-        setIsLoading(false);
-        setIsPlaying(true);
-        audio.play();
-      };
+          const audio = new Audio(result.audioUrl);
+          audioRef.current = audio;
 
-      audio.onended = () => {
-        setIsPlaying(false);
-      };
+          audio.onloadeddata = () => {
+            setIsPlaying(true);
+            const playPromise = audio.play();
+            if (playPromise !== undefined) {
+              playPromise.catch((err) => {
+                console.warn('Audio autoplay blocked:', err);
+                setError('Audio blocked by browser. Click to enable.');
+                setIsPlaying(false);
+                isPlayingQueueRef.current = false;
+              });
+            }
+          };
 
-      audio.onerror = () => {
-        setError('Failed to play audio');
-        setIsLoading(false);
-        setIsPlaying(false);
-      };
-    } catch (err) {
-      console.error('TTS failed:', err);
-      setError(err.response?.data?.detail || 'Speech synthesis failed');
-      setIsLoading(false);
+          audio.onended = () => {
+            playNextInQueue();
+          };
+
+          audio.onerror = () => {
+            playNextInQueue();
+          };
+        } else {
+          // Queue subsequent sentences
+          audioQueueRef.current.push(result.audioUrl);
+        }
+      }
     }
-  }, []);
+  }, [playNextInQueue]);
 
   // Stop playback
   const stop = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
     }
+    audioQueueRef.current = [];
+    isPlayingQueueRef.current = false;
     setIsPlaying(false);
+    setIsLoading(false);
   }, []);
 
   return {

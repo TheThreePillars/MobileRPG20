@@ -1,6 +1,6 @@
 """Campaign schemas for API request/response validation."""
 from datetime import datetime
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
@@ -62,7 +62,7 @@ class CampaignCreate(BaseModel):
     )
     description: Optional[str] = Field(
         None,
-        max_length=500,
+        max_length=2000,
         description="Campaign description and setting"
     )
     starting_level: int = Field(
@@ -176,19 +176,34 @@ class CampaignResponse(BaseModel):
 
 
 class CampaignJoinRequest(BaseModel):
-    """Schema for joining a campaign with a character."""
+    """Schema for joining a campaign with 1-2 characters."""
 
-    character_id: UUID = Field(
+    character_ids: List[UUID] = Field(
         ...,
-        description="Character to join with"
+        min_length=1,
+        max_length=2,
+        description="Character(s) to join with (1-2 characters)"
     )
+
+    @field_validator('character_ids')
+    @classmethod
+    def validate_character_ids(cls, v: List[UUID]) -> List[UUID]:
+        """Ensure no duplicate character IDs."""
+        if len(v) != len(set(v)):
+            raise ValueError('Duplicate character IDs not allowed')
+        return v
 
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
-                    "code": "ABCD",
-                    "character_id": "660e8400-e29b-41d4-a716-446655440000"
+                    "character_ids": ["660e8400-e29b-41d4-a716-446655440000"]
+                },
+                {
+                    "character_ids": [
+                        "660e8400-e29b-41d4-a716-446655440000",
+                        "770e8400-e29b-41d4-a716-446655440001"
+                    ]
                 }
             ]
         }
@@ -206,7 +221,7 @@ class CampaignUpdate(BaseModel):
     )
     description: Optional[str] = Field(
         None,
-        max_length=500,
+        max_length=2000,
         description="Updated description"
     )
     status: Optional[Literal["setup", "active", "paused", "completed"]] = Field(
@@ -282,3 +297,42 @@ class CampaignSummary(BaseModel):
             ]
         }
     }
+
+
+class ParticipantCharacter(BaseModel):
+    """Character info for participant display."""
+    id: UUID
+    name: str
+    class_: str = Field(..., alias="class")
+    level: int
+    race: str
+    hp_current: Optional[int] = None
+    hp_max: Optional[int] = None
+
+    model_config = {"from_attributes": True, "populate_by_name": True}
+
+
+class CampaignParticipantInfo(BaseModel):
+    """Participant with their characters."""
+    player_id: UUID
+    is_creator: bool
+    joined_at: datetime
+    characters: List[ParticipantCharacter]
+
+
+class CampaignParticipantsResponse(BaseModel):
+    """Response for campaign participants list."""
+    campaign_id: UUID
+    campaign_name: str
+    player_count: int
+    character_count: int
+    participants: List[CampaignParticipantInfo]
+
+
+class MyParticipationResponse(BaseModel):
+    """Response for current player's participation in a campaign."""
+    campaign_id: UUID
+    player_id: UUID
+    is_creator: bool
+    character_ids: List[UUID]
+    characters: List[ParticipantCharacter]

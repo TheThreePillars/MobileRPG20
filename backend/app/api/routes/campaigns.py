@@ -8,7 +8,7 @@ from uuid import UUID
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status, Body
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy import func
 
 from app.db.database import get_db
@@ -21,6 +21,10 @@ from app.schemas.campaign import (
     CampaignJoinRequest,
     CampaignUpdate,
     CampaignSettings,
+    CampaignParticipantsResponse,
+    CampaignParticipantInfo,
+    ParticipantCharacter,
+    MyParticipationResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -66,27 +70,35 @@ async def get_campaigns(
             detail="Invalid player ID format"
         )
 
-    # Get all campaigns where player is a participant
-    campaigns = db.query(Campaign).join(
+    # Get all campaigns where player is a participant with player counts in single query
+    # Uses subquery to count participants, avoiding N+1 problem
+    participant_count_subq = db.query(
+        CampaignParticipant.campaign_id,
+        func.count(CampaignParticipant.id).label('player_count')
+    ).group_by(CampaignParticipant.campaign_id).subquery()
+
+    campaigns_with_counts = db.query(
+        Campaign,
+        func.coalesce(participant_count_subq.c.player_count, 0).label('player_count')
+    ).join(
         CampaignParticipant,
         Campaign.id == CampaignParticipant.campaign_id
+    ).outerjoin(
+        participant_count_subq,
+        Campaign.id == participant_count_subq.c.campaign_id
     ).filter(
         CampaignParticipant.player_id == player_uuid
     ).all()
 
-    # Build response with player counts
+    # Build response from single query results
     result = []
-    for campaign in campaigns:
-        player_count = db.query(func.count(CampaignParticipant.id)).filter(
-            CampaignParticipant.campaign_id == campaign.id
-        ).scalar()
-
+    for campaign, player_count in campaigns_with_counts:
         result.append(CampaignSummary(
             id=campaign.id,
             code=campaign.code,
             name=campaign.name,
             status=campaign.status,
-            player_count=player_count or 0,
+            player_count=player_count,
             max_players=campaign.settings.get('max_players', 6) if campaign.settings else 6,
             last_activity=campaign.last_active
         ))
@@ -158,7 +170,7 @@ async def create_campaign(
     participant = CampaignParticipant(
         campaign_id=new_campaign.id,
         player_id=player_uuid,
-        character_id=None,  # Will be set when they join with a character
+        character_ids=[],  # Will be set when they join with a character
         is_creator=True,
         joined_at=datetime.utcnow()
     )
@@ -168,6 +180,12 @@ async def create_campaign(
     db.refresh(new_campaign)
 
     logger.info(f"Campaign created: {new_campaign.code} by player {player_id}")
+
+    # Check for party_founder achievement
+    from app.services.game.achievements import AchievementService
+    AchievementService.check_and_unlock(
+        player_uuid, "party_founder", db, campaign_id=new_campaign.id
+    )
 
     # Build response
     return CampaignResponse(
@@ -254,7 +272,7 @@ async def join_campaign(
     db: Session = Depends(get_db)
 ):
     """
-    Join a campaign with a character.
+    Join a campaign with 1-2 characters.
     Validates campaign exists, max players not exceeded, and player not already joined.
     """
     try:
@@ -284,17 +302,23 @@ async def join_campaign(
             detail="Cannot join a completed campaign"
         )
 
-    # Verify character exists and belongs to player
-    character = db.query(Character).filter(
-        Character.id == join_request.character_id,
-        Character.player_id == player_uuid
-    ).first()
+    # Verify all characters exist and belong to player
+    characters = []
+    for char_id in join_request.character_ids:
+        character = db.query(Character).filter(
+            Character.id == char_id,
+            Character.player_id == player_uuid
+        ).first()
 
-    if not character:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Character not found or does not belong to you"
-        )
+        if not character:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Character {char_id} not found or does not belong to you"
+            )
+        characters.append(character)
+
+    # Convert UUIDs to strings for JSON storage
+    character_id_strings = [str(cid) for cid in join_request.character_ids]
 
     # Check if player already in campaign
     existing_participant = db.query(CampaignParticipant).filter(
@@ -303,14 +327,15 @@ async def join_campaign(
     ).first()
 
     if existing_participant:
-        # If creator is rejoining with a character, update their character_id
-        if existing_participant.is_creator and existing_participant.character_id is None:
-            existing_participant.character_id = join_request.character_id
+        # If creator is rejoining with characters, update their character_ids
+        if existing_participant.is_creator and not existing_participant.character_ids:
+            existing_participant.character_ids = character_id_strings
             db.commit()
+            character_names = [c.name for c in characters]
             return {
-                "message": "Character assigned to campaign",
+                "message": "Characters assigned to campaign",
                 "campaign_code": campaign.code,
-                "character_name": character.name
+                "character_names": character_names
             }
         else:
             raise HTTPException(
@@ -331,11 +356,11 @@ async def join_campaign(
             detail=f"Campaign is full (max {max_players} players)"
         )
 
-    # Add participant
+    # Add participant with character_ids array
     participant = CampaignParticipant(
         campaign_id=campaign.id,
         player_id=player_uuid,
-        character_id=join_request.character_id,
+        character_ids=character_id_strings,
         is_creator=False,
         joined_at=datetime.utcnow()
     )
@@ -347,13 +372,22 @@ async def join_campaign(
 
     db.commit()
 
-    logger.info(f"Player {player_id} joined campaign {campaign.code} with character {character.name}")
+    character_names = [c.name for c in characters]
+    logger.info(f"Player {player_id} joined campaign {campaign.code} with characters: {character_names}")
+
+    # Check for party_member achievement (only for non-creators)
+    if not existing_participant or not existing_participant.is_creator:
+        from app.services.game.achievements import AchievementService
+        AchievementService.check_and_unlock(
+            player_uuid, "party_member", db, campaign_id=campaign.id
+        )
 
     return {
         "message": "Successfully joined campaign",
         "campaign_code": campaign.code,
         "campaign_name": campaign.name,
-        "character_name": character.name
+        "character_names": character_names,
+        "character_count": len(characters)
     }
 
 
@@ -526,3 +560,208 @@ async def update_campaign(
         started_at=None,
         last_activity=campaign.last_active
     )
+
+
+@router.get("/{campaign_id}/participants", response_model=CampaignParticipantsResponse)
+async def get_campaign_participants(
+    campaign_id: UUID,
+    db: Session = Depends(get_db)
+):
+    """
+    Get all participants in a campaign with their characters.
+    Public endpoint - anyone can view participant list.
+    Optimized: Fetches all characters in single query to avoid N+1.
+    """
+    # Find campaign
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+
+    if not campaign:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Campaign not found"
+        )
+
+    # Get all participants
+    participants = db.query(CampaignParticipant).filter(
+        CampaignParticipant.campaign_id == campaign_id
+    ).all()
+
+    # Collect all character IDs from all participants first (avoiding N+1)
+    all_character_ids = []
+    for participant in participants:
+        if participant.character_ids:
+            all_character_ids.extend(participant.get_character_uuids())
+
+    # Fetch all characters in single query
+    character_map = {}
+    if all_character_ids:
+        all_chars = db.query(Character).filter(Character.id.in_(all_character_ids)).all()
+        character_map = {char.id: char for char in all_chars}
+
+    # Build participant info list using pre-fetched characters
+    participant_infos = []
+    total_characters = 0
+
+    for participant in participants:
+        character_ids = participant.get_character_uuids() if participant.character_ids else []
+        characters = []
+
+        for char_id in character_ids:
+            char = character_map.get(char_id)
+            if char:
+                characters.append(ParticipantCharacter(
+                    id=char.id,
+                    name=char.name,
+                    class_=char.class_ or "Unknown",
+                    level=char.level,
+                    race=char.race or "Unknown",
+                    hp_current=char.hp_current,
+                    hp_max=char.hp_max
+                ))
+                total_characters += 1
+
+        participant_infos.append(CampaignParticipantInfo(
+            player_id=participant.player_id,
+            is_creator=participant.is_creator,
+            joined_at=participant.joined_at,
+            characters=characters
+        ))
+
+    return CampaignParticipantsResponse(
+        campaign_id=campaign.id,
+        campaign_name=campaign.name,
+        player_count=len(participants),
+        character_count=total_characters,
+        participants=participant_infos
+    )
+
+
+@router.get("/{campaign_id}/my-participation", response_model=MyParticipationResponse)
+async def get_my_participation(
+    campaign_id: UUID,
+    player_id: str = Depends(get_current_player_id),
+    db: Session = Depends(get_db)
+):
+    """
+    Get current player's participation details in a campaign.
+    Requires authentication.
+    """
+    try:
+        player_uuid = UUID(player_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid player ID format"
+        )
+
+    # Find campaign
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+
+    if not campaign:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Campaign not found"
+        )
+
+    # Find participant
+    participant = db.query(CampaignParticipant).filter(
+        CampaignParticipant.campaign_id == campaign_id,
+        CampaignParticipant.player_id == player_uuid
+    ).first()
+
+    if not participant:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="You are not a participant in this campaign"
+        )
+
+    # Get character IDs
+    character_ids = participant.get_character_uuids() if participant.character_ids else []
+
+    # Fetch characters
+    characters = []
+    if character_ids:
+        chars = db.query(Character).filter(Character.id.in_(character_ids)).all()
+        for char in chars:
+            characters.append(ParticipantCharacter(
+                id=char.id,
+                name=char.name,
+                class_=char.class_ or "Unknown",
+                level=char.level,
+                race=char.race or "Unknown",
+                hp_current=char.hp_current,
+                hp_max=char.hp_max
+            ))
+
+    return MyParticipationResponse(
+        campaign_id=campaign.id,
+        player_id=participant.player_id,
+        is_creator=participant.is_creator,
+        character_ids=character_ids,
+        characters=characters
+    )
+
+
+@router.delete("/{campaign_id}", response_model=dict)
+async def delete_campaign(
+    campaign_id: UUID,
+    player_id: str = Depends(get_current_player_id),
+    db: Session = Depends(get_db)
+):
+    """
+    Delete a campaign.
+    Only the campaign creator can delete the campaign.
+    This will remove all participants and associated data.
+    """
+    try:
+        player_uuid = UUID(player_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid player ID format"
+        )
+
+    # Find campaign
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+
+    if not campaign:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Campaign not found"
+        )
+
+    # Verify player is the creator
+    if campaign.creator_id != player_uuid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the campaign creator can delete the campaign"
+        )
+
+    campaign_code = campaign.code
+    campaign_name = campaign.name
+
+    # Clear campaign_id references in player achievements (preserve achievement records)
+    try:
+        from app.db.models.achievement import PlayerAchievement
+        db.query(PlayerAchievement).filter(
+            PlayerAchievement.campaign_id == campaign_id
+        ).update({PlayerAchievement.campaign_id: None})
+    except Exception as e:
+        logger.warning(f"Could not clear achievement references: {e}")
+
+    # Delete all participants (due to foreign key constraints)
+    db.query(CampaignParticipant).filter(
+        CampaignParticipant.campaign_id == campaign_id
+    ).delete()
+
+    # Delete the campaign (sessions and dice_rolls cascade automatically)
+    db.delete(campaign)
+    db.commit()
+
+    logger.info(f"Campaign {campaign_code} ({campaign_name}) deleted by player {player_id}")
+
+    return {
+        "message": "Campaign deleted successfully",
+        "campaign_code": campaign_code,
+        "campaign_name": campaign_name
+    }

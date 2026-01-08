@@ -30,10 +30,19 @@ class Session(Base):
     # Session Statistics
     statistics = Column(JSON, nullable=True)  # {"turns": 45, "rolls": 67, "tokens_used": 12500, ...}
 
+    # AI-Generated Session Recap
+    recap = Column(Text, nullable=True)  # AI-generated narrative summary of session
+    recap_generated_at = Column(DateTime, nullable=True)  # When recap was generated
+
+    # Session State (for persistence/save-load)
+    game_state = Column(JSON, nullable=True)  # Complete game state snapshot
+    last_save_time = Column(DateTime, nullable=True)  # When state was last saved
+    save_description = Column(Text, nullable=True)  # Optional description of save point
+
     # Relationships
     campaign = relationship("Campaign", back_populates="sessions")
     events = relationship("SessionEvent", back_populates="session", cascade="all, delete-orphan")
-    dice_rolls = relationship("DiceRoll", back_populates="session")
+    dice_rolls = relationship("DiceRoll", back_populates="session", cascade="all, delete-orphan")
 
     # Constraints
     __table_args__ = (
@@ -53,6 +62,13 @@ class Session(Base):
         """Check if session is currently active."""
         return self.ended_at is None
 
+    def save_state(self, game_state: dict, description: str = None):
+        """Save current game state to session."""
+        self.game_state = game_state
+        self.last_save_time = datetime.utcnow()
+        if description:
+            self.save_description = description
+
     def __repr__(self):
         return f"<Session(id={self.id}, campaign_id={self.campaign_id}, session_number={self.session_number})>"
 
@@ -64,7 +80,12 @@ class SessionEvent(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
     # Foreign Keys
-    session_id = Column(UUID(as_uuid=True), ForeignKey("sessions.id"), nullable=False)
+    session_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id"),
+        nullable=False,
+        index=True
+    )
     player_id = Column(UUID(as_uuid=True), ForeignKey("players.id"), nullable=True)
     character_id = Column(UUID(as_uuid=True), ForeignKey("characters.id"), nullable=True)
 
