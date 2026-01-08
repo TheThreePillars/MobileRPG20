@@ -2,6 +2,8 @@
  * WebSocket service for real-time game communication.
  */
 
+const isDev = import.meta.env.DEV;
+
 class WebSocketService {
   constructor() {
     this.ws = null;
@@ -10,19 +12,35 @@ class WebSocketService {
     this.reconnectDelay = 1000;
     this.listeners = new Map();
     this.campaignId = null;
+    this.isManuallyClosing = false;
+    this.pendingDisconnect = false;
   }
 
   connect(campaignId, token) {
-    // Prevent duplicate connections
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      console.log('WebSocket already connected');
+    // Prevent duplicate connections to same campaign
+    if (
+      this.ws &&
+      this.campaignId === campaignId &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      if (this.pendingDisconnect) {
+        this.pendingDisconnect = false;
+      }
+      if (isDev) console.log('WebSocket already connected');
       return;
     }
 
     // Close any existing connection
     if (this.ws) {
+      this.isManuallyClosing = true;
       this.ws.close(1000, 'Reconnecting');
       this.ws = null;
+    }
+
+    // Clear listeners when switching campaigns to prevent memory leak
+    if (this.campaignId && this.campaignId !== campaignId) {
+      this.listeners.clear();
+      if (isDev) console.log('Cleared listeners for campaign switch');
     }
 
     this.campaignId = campaignId;
@@ -35,7 +53,14 @@ class WebSocketService {
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = () => {
-      console.log('WebSocket connected');
+      if (isDev) console.log('WebSocket connected');
+      this.isManuallyClosing = false;
+      if (this.pendingDisconnect) {
+        this.pendingDisconnect = false;
+        this.isManuallyClosing = true;
+        this.ws.close(1000, 'User disconnected');
+        return;
+      }
       this.reconnectAttempts = 0;
       this.emit('connected', { campaignId });
     };
@@ -45,24 +70,28 @@ class WebSocketService {
         const message = JSON.parse(event.data);
         this.emit(message.type, message.data);
       } catch (error) {
-        console.error('Failed to parse WebSocket message:', error);
+        if (isDev) console.error('Failed to parse WebSocket message:', error);
       }
     };
 
     this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
+      if (this.isManuallyClosing) {
+        return;
+      }
+      if (isDev) console.error('WebSocket error:', error);
       this.emit('error', error);
     };
 
     this.ws.onclose = (event) => {
-      console.log('WebSocket closed:', event.code, event.reason);
+      if (isDev) console.log('WebSocket closed:', event.code, event.reason);
+      this.isManuallyClosing = false;
       this.emit('disconnected', { code: event.code, reason: event.reason });
 
       // Attempt reconnection if not a normal close
       if (event.code !== 1000 && this.reconnectAttempts < this.maxReconnectAttempts) {
         this.reconnectAttempts++;
         const delay = this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1);
-        console.log(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
+        if (isDev) console.log(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
         setTimeout(() => this.connect(campaignId, token), delay);
       }
     };
@@ -70,16 +99,34 @@ class WebSocketService {
 
   disconnect() {
     if (this.ws) {
+      if (this.ws.readyState === WebSocket.CONNECTING) {
+        this.pendingDisconnect = true;
+        return;
+      }
+      this.isManuallyClosing = true;
       this.ws.close(1000, 'User disconnected');
       this.ws = null;
     }
+    // Reset state on disconnect
+    this.reconnectAttempts = 0;
+    this.campaignId = null;
   }
 
-  send(type, data) {
+  // Clear all event listeners (call when leaving game session)
+  clearListeners() {
+    this.listeners.clear();
+  }
+
+  send(typeOrMessage, data) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type, data }));
+      // Support both send({ type, data }) and send(type, data) calling conventions
+      if (typeof typeOrMessage === 'object' && typeOrMessage.type) {
+        this.ws.send(JSON.stringify(typeOrMessage));
+      } else {
+        this.ws.send(JSON.stringify({ type: typeOrMessage, data }));
+      }
     } else {
-      console.warn('WebSocket is not connected');
+      if (isDev) console.warn('WebSocket is not connected');
     }
   }
 

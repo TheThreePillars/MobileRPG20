@@ -3,13 +3,19 @@ WebSocket Connection Manager
 
 Manages active WebSocket connections for real-time gameplay.
 Tracks connections per campaign and provides methods to broadcast messages.
+Includes message batching for high-frequency combat updates.
 """
+import asyncio
 import logging
 from typing import Dict, List, Optional, Set
 from uuid import UUID
+from collections import defaultdict
 from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
+
+# Message batching interval in seconds
+BATCH_INTERVAL_MS = 50  # 50ms batching window
 
 
 class ConnectionManager:
@@ -30,6 +36,12 @@ class ConnectionManager:
         # Track which player owns which connection for quick lookup
         # Structure: {websocket: (campaign_id, player_id)}
         self.connection_map: Dict[WebSocket, tuple[UUID, UUID]] = {}
+
+        # Message batching for high-frequency updates (combat, HP changes)
+        # Structure: {campaign_id: [pending_messages]}
+        self._message_batches: Dict[UUID, List[dict]] = defaultdict(list)
+        self._batch_tasks: Dict[UUID, asyncio.Task] = {}
+        self._batch_locks: Dict[UUID, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def connect(
         self,
@@ -243,6 +255,75 @@ class ConnectionManager:
             total += len(connections)
 
         return total
+
+    async def queue_batch_message(
+        self,
+        campaign_id: UUID,
+        message: dict,
+        exclude_player: Optional[UUID] = None
+    ) -> None:
+        """
+        Queue a message for batched delivery. Use for high-frequency updates
+        like combat state changes, HP updates, etc.
+
+        Messages are collected for BATCH_INTERVAL_MS and sent together.
+
+        Args:
+            campaign_id: Campaign identifier
+            message: Message to queue
+            exclude_player: Optional player to exclude
+        """
+        async with self._batch_locks[campaign_id]:
+            # Add exclude info to message
+            batch_msg = {**message, "_exclude": str(exclude_player) if exclude_player else None}
+            self._message_batches[campaign_id].append(batch_msg)
+
+            # Start batch flush task if not running
+            if campaign_id not in self._batch_tasks or self._batch_tasks[campaign_id].done():
+                self._batch_tasks[campaign_id] = asyncio.create_task(
+                    self._flush_batch(campaign_id)
+                )
+
+    async def _flush_batch(self, campaign_id: UUID) -> None:
+        """Flush batched messages after delay."""
+        await asyncio.sleep(BATCH_INTERVAL_MS / 1000.0)
+
+        async with self._batch_locks[campaign_id]:
+            messages = self._message_batches[campaign_id]
+            if not messages:
+                return
+
+            # Clear the batch
+            self._message_batches[campaign_id] = []
+
+        # Group messages by exclude_player
+        grouped: Dict[Optional[str], List[dict]] = defaultdict(list)
+        for msg in messages:
+            exclude = msg.pop("_exclude", None)
+            grouped[exclude].append(msg)
+
+        # Send batched messages
+        for exclude_str, batch in grouped.items():
+            # Safely parse exclude_player UUID
+            exclude_player = None
+            if exclude_str:
+                try:
+                    exclude_player = UUID(exclude_str)
+                except (ValueError, TypeError):
+                    logger.warning(f"Invalid exclude player UUID: {exclude_str}")
+
+            if len(batch) == 1:
+                # Single message, send directly
+                await self.broadcast_to_campaign(campaign_id, batch[0], exclude_player)
+            else:
+                # Multiple messages, send as batch
+                batch_message = {
+                    "type": "batch",
+                    "data": {"messages": batch}
+                }
+                await self.broadcast_to_campaign(campaign_id, batch_message, exclude_player)
+
+        logger.debug(f"Flushed {len(messages)} batched messages for campaign {campaign_id}")
 
 
 # Global connection manager instance

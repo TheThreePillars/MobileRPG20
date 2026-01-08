@@ -208,7 +208,10 @@ async def websocket_game_endpoint(
 
             if connection_info:
                 # Notify other players that this player left
-                await game_handler.handle_player_left(campaign_id, player_id, db)
+                try:
+                    await game_handler.handle_player_left(campaign_id, player_id, db)
+                except Exception as cleanup_error:
+                    logger.error(f"Error during player left cleanup: {cleanup_error}", exc_info=True)
 
             logger.info(f"WebSocket cleanup complete for player {player_id}")
 
